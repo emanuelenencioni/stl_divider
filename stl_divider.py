@@ -1,3 +1,4 @@
+import gc
 import os
 import sys
 
@@ -62,15 +63,21 @@ def dice_stl_serial(
     # one.  When a cutting plane intersects multiple disconnected bodies at
     # once, trimesh's capping can bridge separate cross-sections into one
     # malformed polygon, producing wrong geometry.
+    # Extract bounds before freeing the mesh
+    min_b, max_b = mesh.bounds
+
     bodies = mesh.split()
+    del mesh  # original mesh no longer needed; free its memory
     if len(bodies) > 1:
         print(f"Mesh contains {len(bodies)} separate bodies; slicing each independently.")
+
+    # Pre-compute per-body bounds once, outside the tile loop
+    body_bounds = [body.bounds for body in bodies]
 
     output_folder = "output_parts"
     os.makedirs(output_folder, exist_ok=True)
 
     # Calculate Grid — use _safe_grid to avoid np.arange float issues
-    min_b, max_b = mesh.bounds
     x_start = np.floor(min_b[0] / size_x) * size_x
     x_stop = np.ceil(max_b[0] / size_x) * size_x
     y_start = np.floor(min_b[1] / size_y) * size_y
@@ -85,7 +92,7 @@ def dice_stl_serial(
     success_count = 0
 
     # Process sequentially
-    for x, y in tqdm(work_items, desc="Dicing STL"):
+    for tile_idx, (x, y) in enumerate(tqdm(work_items, desc="Dicing STL")):
         # Define the 4 cutting planes
         planes = [
             (np.array([x, 0, 0], dtype=float), np.array([1, 0, 0], dtype=float)),           # Min X
@@ -96,7 +103,12 @@ def dice_stl_serial(
 
         # Slice each body independently, then merge the results for this tile
         tile_parts = []
-        for body in bodies:
+        for body, (b_min, b_max) in zip(bodies, body_bounds):
+            # Bounding-box pre-filter: skip bodies that lie entirely outside
+            # this tile — slicing would produce an empty result anyway.
+            if b_max[0] < x or b_min[0] > x + size_x \
+                    or b_max[1] < y or b_min[1] > y + size_y:
+                continue
             result = _slice_single_body(body, planes)
             if result is not None:
                 tile_parts.append(result)
@@ -112,6 +124,13 @@ def dice_stl_serial(
             save_path = os.path.join(output_folder, file_name)
             tile_mesh.export(save_path)
             success_count += 1
+            del tile_mesh
+
+        del tile_parts
+
+        # Periodically nudge the GC to reclaim memory from trimesh internals
+        if tile_idx % 100 == 0:
+            gc.collect()
 
     print(f"\nDone! Successfully generated {success_count} solid parts in '{output_folder}'.")
 
