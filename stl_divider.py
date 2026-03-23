@@ -1,10 +1,15 @@
+import argparse
 import gc
+import json
 import os
 import sys
+from typing import cast
 
 import numpy as np
 import trimesh
 from tqdm import tqdm
+
+ALIGNMENT_REF_FILE = ".alignment_ref"
 
 
 def _safe_grid(start: float, stop: float, step: float) -> np.ndarray:
@@ -36,26 +41,67 @@ def _slice_single_body(
     return temp
 
 
+def _load_and_scale(path: str, scale: float) -> trimesh.Trimesh:
+    """Load an STL and apply a uniform XYZ scale."""
+    m = cast(trimesh.Trimesh, trimesh.load(path, force="mesh", process=True))
+    if scale != 1.0:
+        matrix = np.eye(4)
+        matrix[:3, :3] *= scale
+        m.apply_transform(matrix)
+    return m
+
+
+def _save_alignment_ref(center_x: float, center_y: float) -> None:
+    """Persist the XY reference centre to disk."""
+    with open(ALIGNMENT_REF_FILE, "w") as f:
+        json.dump({"center_x": center_x, "center_y": center_y}, f, indent=2)
+    print(f"Reference centre saved to '{ALIGNMENT_REF_FILE}' "
+          f"({center_x:.4f}, {center_y:.4f})")
+
+
+def _load_alignment_ref() -> tuple[float, float] | None:
+    """Load the XY reference centre from disk, or return None if not found."""
+    if not os.path.exists(ALIGNMENT_REF_FILE):
+        return None
+    with open(ALIGNMENT_REF_FILE) as f:
+        data = json.load(f)
+    return float(data["center_x"]), float(data["center_y"])
+
+
 def dice_stl_serial(
     input_file: str,
     size_x: float,
     size_y: float,
     scale_factor: float = 1.0,
+    save_ref: bool = False,
 ) -> None:
     if not os.path.exists(input_file):
-        print(f"Error: File {input_file} not found.")
+        print(f"Error: File '{input_file}' not found.")
         return
 
     print(f"Loading {input_file}...")
-    # force='mesh' guarantees a Trimesh even if the file contains a Scene
-    mesh = trimesh.load(input_file, force="mesh", process=True)
+    mesh = _load_and_scale(input_file, scale_factor)
 
-    # --- RESCALING ---
-    if scale_factor != 1.0:
-        print(f"Rescaling model by {scale_factor * 100}%...")
-        matrix = np.eye(4)
-        matrix[:3, :3] *= scale_factor
-        mesh.apply_transform(matrix)
+    center = (mesh.bounds[0] + mesh.bounds[1]) / 2
+
+    # --- REFERENCE ALIGNMENT ---
+    if save_ref:
+        # This model becomes the new reference: save its centre and skip
+        # any alignment (it is already in the right position).
+        _save_alignment_ref(float(center[0]), float(center[1]))
+    else:
+        ref = _load_alignment_ref()
+        if ref is not None:
+            ref_cx, ref_cy = ref
+            shift_x = ref_cx - float(center[0])
+            shift_y = ref_cy - float(center[1])
+            print(f"Auto-aligning to saved reference "
+                  f"({ref_cx:.4f}, {ref_cy:.4f})...")
+            print(f"  Shifting by ({shift_x:.4f}, {shift_y:.4f})")
+            mesh.apply_translation([shift_x, shift_y, 0.0])
+        else:
+            print("No alignment reference found — run with --save-ref on "
+                  "the reference model first.")
 
     mesh.fix_normals()
 
@@ -69,7 +115,8 @@ def dice_stl_serial(
     bodies = mesh.split()
     del mesh  # original mesh no longer needed; free its memory
     if len(bodies) > 1:
-        print(f"Mesh contains {len(bodies)} separate bodies; slicing each independently.")
+        print(f"Mesh contains {len(bodies)} separate bodies; "
+              "slicing each independently.")
 
     # Pre-compute per-body bounds once, outside the tile loop
     body_bounds = [body.bounds for body in bodies]
@@ -79,9 +126,9 @@ def dice_stl_serial(
 
     # Calculate Grid — use _safe_grid to avoid np.arange float issues
     x_start = np.floor(min_b[0] / size_x) * size_x
-    x_stop = np.ceil(max_b[0] / size_x) * size_x
+    x_stop  = np.ceil(max_b[0]  / size_x) * size_x
     y_start = np.floor(min_b[1] / size_y) * size_y
-    y_stop = np.ceil(max_b[1] / size_y) * size_y
+    y_stop  = np.ceil(max_b[1]  / size_y) * size_y
 
     x_grid = _safe_grid(x_start, x_stop, size_x)
     y_grid = _safe_grid(y_start, y_stop, size_y)
@@ -95,10 +142,10 @@ def dice_stl_serial(
     for tile_idx, (x, y) in enumerate(tqdm(work_items, desc="Dicing STL")):
         # Define the 4 cutting planes
         planes = [
-            (np.array([x, 0, 0], dtype=float), np.array([1, 0, 0], dtype=float)),           # Min X
-            (np.array([x + size_x, 0, 0], dtype=float), np.array([-1, 0, 0], dtype=float)), # Max X
-            (np.array([0, y, 0], dtype=float), np.array([0, 1, 0], dtype=float)),           # Min Y
-            (np.array([0, y + size_y, 0], dtype=float), np.array([0, -1, 0], dtype=float)), # Max Y
+            (np.array([x,          0, 0], dtype=float), np.array([ 1, 0, 0], dtype=float)),  # Min X
+            (np.array([x + size_x, 0, 0], dtype=float), np.array([-1, 0, 0], dtype=float)),  # Max X
+            (np.array([0, y,          0], dtype=float), np.array([0,  1, 0], dtype=float)),  # Min Y
+            (np.array([0, y + size_y, 0], dtype=float), np.array([0, -1, 0], dtype=float)),  # Max Y
         ]
 
         # Slice each body independently, then merge the results for this tile
@@ -106,8 +153,8 @@ def dice_stl_serial(
         for body, (b_min, b_max) in zip(bodies, body_bounds):
             # Bounding-box pre-filter: skip bodies that lie entirely outside
             # this tile — slicing would produce an empty result anyway.
-            if b_max[0] < x or b_min[0] > x + size_x \
-                    or b_max[1] < y or b_min[1] > y + size_y:
+            if (b_max[0] < x or b_min[0] > x + size_x
+                    or b_max[1] < y or b_min[1] > y + size_y):
                 continue
             result = _slice_single_body(body, planes)
             if result is not None:
@@ -132,16 +179,28 @@ def dice_stl_serial(
         if tile_idx % 100 == 0:
             gc.collect()
 
-    print(f"\nDone! Successfully generated {success_count} solid parts in '{output_folder}'.")
+    print(f"\nDone! Successfully generated {success_count} solid parts "
+          f"in '{output_folder}'.")
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 4:
-        print("Usage: python stl_divider.py <filename.stl> <size_x> <size_y> [scale_factor]")
-    else:
-        file_input = sys.argv[1]
-        dim_x = float(sys.argv[2])
-        dim_y = float(sys.argv[3])
-        scale = float(sys.argv[4]) if len(sys.argv) > 4 else 1.0
+    parser = argparse.ArgumentParser(
+        description="Slice an STL file into a grid of tiles."
+    )
+    parser.add_argument("filename",             help="Input STL file")
+    parser.add_argument("size_x",  type=float,  help="Tile width  (X axis)")
+    parser.add_argument("size_y",  type=float,  help="Tile height (Y axis)")
+    parser.add_argument("scale",   type=float,  nargs="?", default=1.0,
+                        help="Uniform scale factor (default: 1.0)")
+    parser.add_argument("--save-ref", action="store_true",
+                        help="Save this model's centre as the alignment "
+                             "reference for all future runs")
+    args = parser.parse_args()
 
-        dice_stl_serial(file_input, dim_x, dim_y, scale)
+    dice_stl_serial(
+        args.filename,
+        args.size_x,
+        args.size_y,
+        args.scale,
+        args.save_ref,
+    )
